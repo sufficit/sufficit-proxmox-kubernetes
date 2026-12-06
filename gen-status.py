@@ -24,6 +24,8 @@ import os
 import re
 import socket
 import subprocess
+import sys
+import syslog
 import tempfile
 
 OUT_DIR = "/usr/share/pve-manager/js/k8s"
@@ -33,6 +35,7 @@ OUT_HISTORY = os.path.join(OUT_DIR, "history.json")
 OUT_POD_HISTORY = os.path.join(OUT_DIR, "pod-history.json")
 OUT_NODE_HISTORY = os.path.join(OUT_DIR, "node-history.json")
 K3S = "/usr/local/bin/k3s"
+KUBECTL = "/usr/local/sbin/k8s-ui-kubectl"
 NODENAME = socket.gethostname().split(".")[0]
 
 # History (graphs) moved to k8s-rrd-collect (RRD, every PVE node); these JSON
@@ -60,7 +63,7 @@ TS_RE = re.compile(r"\[(\d{2})/(\d{2})/(\d{4}):(\d{2}):(\d{2}):(\d{2}) ([+-]\d{4
 def kc_json(*args, timeout=20):
     try:
         r = subprocess.run(
-            [K3S, "kubectl", *args], capture_output=True, text=True, timeout=timeout
+            [KUBECTL, *args], capture_output=True, text=True, timeout=timeout
         )
         return json.loads(r.stdout) if r.returncode == 0 else None
     except Exception:
@@ -70,7 +73,7 @@ def kc_json(*args, timeout=20):
 def kc_text(*args, timeout=20):
     try:
         r = subprocess.run(
-            [K3S, "kubectl", *args], capture_output=True, text=True, timeout=timeout
+            [KUBECTL, *args], capture_output=True, text=True, timeout=timeout
         )
         return r.stdout if r.returncode == 0 else ""
     except Exception:
@@ -413,11 +416,18 @@ def fmt_ports(svc):
 
 
 # ------------------------------------------------------------------ apps.json
+def require_app_resources(resource):
+    result = kc_json("get", resource, "-A", "-o", "json")
+    if not isinstance(result, dict) or not isinstance(result.get("items"), list):
+        raise RuntimeError(f"Could not list Kubernetes {resource}; keeping previous app snapshot")
+    return result
+
+
 def build_apps():
-    ctrls = kc_json("get", "deployments,statefulsets,daemonsets", "-A", "-o", "json") or {"items": []}
-    rs = kc_json("get", "replicasets", "-A", "-o", "json") or {"items": []}
-    pods = kc_json("get", "pods", "-A", "-o", "json") or {"items": []}
-    svcs = kc_json("get", "svc", "-A", "-o", "json") or {"items": []}
+    ctrls = require_app_resources("deployments,statefulsets,daemonsets")
+    rs = require_app_resources("replicasets")
+    pods = require_app_resources("pods")
+    svcs = require_app_resources("svc")
 
     node_cpus, node_mem = node_capacity()
     metrics = pod_metrics()
@@ -792,7 +802,6 @@ def cleanup_legacy_history():
 
 
 if __name__ == "__main__":
-    import sys
     import time
 
     if "--if-demand" in sys.argv:
@@ -806,6 +815,11 @@ if __name__ == "__main__":
             print(f"idle: no UI request in {DEMAND_WINDOW}s, snapshot age {int(age)}s")
             sys.exit(0)
     cleanup_legacy_history()
+    try:
+        n = build_apps()
+    except RuntimeError as exc:
+        syslog.openlog("gen-k8s-status")
+        syslog.syslog(syslog.LOG_ERR, str(exc))
+        sys.exit(str(exc))
     build_status()
-    n = build_apps()
     print(f"ok: {OUT_STATUS} / {OUT_APPS} ({n} apps)")

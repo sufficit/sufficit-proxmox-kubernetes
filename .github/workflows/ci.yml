@@ -27,6 +27,9 @@ jobs:
       - name: Python (py_compile)
         run: python3 -m py_compile patch_ui.py gen-status.py && python3 -c "import ast,sys; ast.parse(open('k8s-rrd-collect').read())"
 
+      - name: Snapshot Kubernetes (unittest)
+        run: python3 -m unittest discover -s tests -p 'test_gen_status.py'
+
       # Sintaxe JavaScript: painel do browser e suite Playwright.
       - name: JavaScript (node --check)
         run: |
@@ -43,7 +46,7 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y -qq shellcheck
           fi
-          shellcheck -S warning manage.sh k8s-ui-guard host-update.sh tests/pve-test-user.sh
+          shellcheck -S warning manage.sh k8s-ui-guard host-update.sh k8s-ui-kubectl tests/pve-test-user.sh
 
       # npm ci falha se package.json e package-lock.json divergirem.
       # Nao baixa browsers: a suite Playwright roda contra um host PVE real,

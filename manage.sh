@@ -19,6 +19,7 @@ TPL=/usr/share/pve-manager/index.html.tpl
 K8S_DIR=/usr/share/pve-manager/js/k8s
 K8S_STATE_DIR=/var/lib/pve-manager/k8s
 GEN=/usr/local/sbin/gen-k8s-status.py
+KUBECTL=/usr/local/sbin/k8s-ui-kubectl
 FQDN=$(hostname -f)
 SHORT=$(hostname)
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -104,7 +105,9 @@ verify() {
   systemctl is-active --quiet k8s-rrd-collect.timer && ok "k8s-rrd-collect.timer ativo (historico RRD)" || fail "k8s-rrd-collect.timer inativo"
 
   echo "== Serviços =="
-  for s in k3s pveproxy pvedaemon pvestatd; do
+  k3s_unit=k3s
+  [ ! -e /run/netns/sufficit-k3s-dualstack ] || k3s_unit=sufficit-k3s-dualstack
+  for s in "$k3s_unit" pveproxy pvedaemon pvestatd; do
     st=$(systemctl is-active "$s" 2>/dev/null)
     [ "$st" = active ] && ok "$s: active" || fail "$s: $st"
   done
@@ -217,7 +220,9 @@ import json,sys
 d=json.load(sys.stdin)
 m=[s for s in d if s['service']=='k3s']
 print(m[0]['state'] if m else 'AUSENTE')" 2>/dev/null)
-  [ "$out" = running ] && ok "/services lista k3s=running" || fail "/services: $out"
+  if [ "$k3s_unit" = k3s ]; then
+    [ "$out" = running ] && ok "/services lista k3s=running" || fail "/services: $out"
+  fi
 
   napps=$(pvesh get /cluster/resources --output-format json 2>/dev/null | python3 -c "
 import json,sys
@@ -231,8 +236,8 @@ print(len(ks))" 2>/dev/null)
   fi
 
   echo "== Cluster K3s =="
-  notready=$(k3s kubectl get nodes --no-headers 2>/dev/null | awk '$2 != "Ready"' | wc -l)
-  total=$(k3s kubectl get nodes --no-headers 2>/dev/null | wc -l)
+  nodes=$("$KUBECTL" get nodes --request-timeout=10s --no-headers)
+  read -r total notready < <(awk 'NF { total++; if ($2 != "Ready") failed++ } END { print total+0, failed+0 }' <<<"$nodes")
   [ "${total:-0}" -gt 0 ] && [ "${notready:-1}" = "0" ] \
     && ok "cluster Kubernetes: ${total} nó(s), todos Ready" \
     || fail "cluster Kubernetes: ${notready:-1}/${total:-0} nó(s) não Ready"
@@ -268,6 +273,7 @@ uninstall() {
   # desinstalacoes, mas como a integracao e um POC removemos o diretorio nosso.
   rm -rf "$K8S_STATE_DIR" && echo "  removido: $K8S_STATE_DIR (notas)"
   ( crontab -l 2>/dev/null | grep -v gen-k8s-status | grep -v 'k8snet-apply-node' || true ) | crontab -
+  rm -f "$KUBECTL"
   rm -f "$GEN" && echo "  removido: $GEN"
   systemctl disable --now k8s-rrd-collect.timer >/dev/null 2>&1
   rm -f /usr/local/sbin/k8s-rrd-collect /etc/systemd/system/k8s-rrd-collect.service /etc/systemd/system/k8s-rrd-collect.timer

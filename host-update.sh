@@ -121,7 +121,7 @@ chmod +x "$NEW/manage.sh" "$NEW/host-update.sh" 2> /dev/null || true
 chmod +x "$NEW/k8s-ui-guard" "$NEW/k8snet-apply-node" 2> /dev/null || true
 
 apply_and_verify() {
-  ( cd "$DEPLOY_DIR" && python3 patch_ui.py && bash manage.sh verify )
+  ( cd "$DEPLOY_DIR" && python3 patch_ui.py && /usr/local/sbin/gen-k8s-status.py && bash manage.sh verify )
 }
 
 STAMP=$(date +%Y%m%d-%H%M%S)

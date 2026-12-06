@@ -463,6 +463,12 @@ patch(
     marker="{ name => 'k8snet' },",
 )
 
+# Shared kubectl entry point for the snapshot, application API and health checks.
+_kubectl_src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "k8s-ui-kubectl")
+_kubectl_dst = "/usr/local/sbin/k8s-ui-kubectl"
+if not os.path.exists(_kubectl_dst) or open(_kubectl_dst, "rb").read() != open(_kubectl_src, "rb").read():
+    subprocess.run(["install", "-m", "0755", _kubectl_src, _kubectl_dst], check=True)
+
 # gerador de JSONs: mesma politica do K8sApp.pm (arquivo nosso, sem .bak)
 GEN_DST = "/usr/local/sbin/gen-k8s-status.py"
 GEN_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gen-status.py")

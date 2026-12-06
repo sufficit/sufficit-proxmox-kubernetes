@@ -103,7 +103,7 @@ sub launder {
 
 sub run_kubectl {
     my (@args) = @_;
-    my @cmd = ('/usr/local/bin/k3s', 'kubectl', @args);
+    my @cmd = ('/usr/local/sbin/k8s-ui-kubectl', @args);
     my ($out, $err) = ('', '');
     my $ok = eval {
         # PVE::Tools::run_command delivers each line WITHOUT the trailing
@@ -140,7 +140,7 @@ sub console_shell {
     my $namespace = launder($app->{namespace}, 'namespace');
     my $podname = launder($pod, 'pod');
     for my $shell (@console_shells) {
-        my @probe = ('/usr/local/bin/k3s', 'kubectl', '-n', $namespace, 'exec', $podname);
+        my @probe = ('/usr/local/sbin/k8s-ui-kubectl', '-n', $namespace, 'exec', $podname);
         push @probe, ('-c', launder($container, 'container'))
             if defined($container) && $container ne '';
         push @probe, ('--', $shell, '-c', 'true');
@@ -156,7 +156,7 @@ sub console_command {
 
     # Primary path: an interactive shell in the app's own container.
     if (defined($shell)) {
-        my @cmd = ('/usr/local/bin/k3s', 'kubectl', '-n', $namespace,
+        my @cmd = ('/usr/local/sbin/k8s-ui-kubectl', '-n', $namespace,
             'exec', '-i', '-t', $podname);
         push @cmd, ('-c', launder($container, 'container'))
             if defined($container) && $container ne '';
@@ -170,7 +170,7 @@ sub console_command {
     # local k3s registry cache of this POC host. Note: like every
     # `kubectl debug`, the ephemeral container stays in the pod spec until the
     # pod is recreated.
-    my @cmd = ('/usr/local/bin/k3s', 'kubectl', '-n', $namespace,
+    my @cmd = ('/usr/local/sbin/k8s-ui-kubectl', '-n', $namespace,
         'debug', '-i', '-t', "pod/$podname", '--image', 'busybox:1.36');
     push @cmd, ('--target', launder($container, 'container'))
         if defined($container) && $container ne '';
