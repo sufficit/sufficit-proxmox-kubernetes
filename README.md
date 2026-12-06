@@ -80,8 +80,20 @@ reserva de recursos continua lógica, dentro do Kubernetes
 fictício nem transforma Pod em VM. O que sobe para a árvore são as
 **aplicações**, com `node='Kubernetes'` (pseudo-host do agrupamento),
 `k8snode` = nó real que serve a API e `status` (`ok`/`degraded`) calculado a
-partir das réplicas. A Server View agrupa tudo sob `Datacenter → Kubernetes`;
-a Folder View continua agrupando por tipo em “Kubernetes Applications”.
+partir das réplicas. As aplicações ficam em `Datacenter → Kubernetes` na
+Server View e em “Kubernetes Applications” na Folder View.
+
+Na Server View, expanda um host Proxmox para ver os pods (`k8spod`) que ele
+executa. O plugin procura primeiro o nome exato do nó Kubernetes entre os
+hosts cadastrados no Proxmox. Para nós com sufixo `-dualstack`, também procura
+o host com sufixo `-cloud`, como `castrum-dualstack` → `castrum-cloud`. O nome
+original continua no identificador do pod. Os pods de nós externos ficam
+disponíveis em “Kubernetes Pods” na Folder View.
+
+Se o agrupamento estiver vazio, confira `spec.nodeName` no Kubernetes e o
+campo `node` do recurso `k8spod` em
+`pvesh get /cluster/resources --output-format json`.
+[Registro da correção e validação em produção](docs/activities/202612061529-k8s-pods-por-host.md).
 
 | Arquivo | Papel |
 |---|---|
