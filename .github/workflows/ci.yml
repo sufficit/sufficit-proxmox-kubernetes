@@ -27,8 +27,8 @@ jobs:
       - name: Python (py_compile)
         run: python3 -m py_compile patch_ui.py gen-status.py && python3 -c "import ast,sys; ast.parse(open('k8s-rrd-collect').read())"
 
-      - name: Snapshot Kubernetes (unittest)
-        run: python3 -m unittest discover -s tests -p 'test_gen_status.py'
+      - name: Snapshot e agrupamento Kubernetes (unittest)
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
 
       # Sintaxe JavaScript: painel do browser e suite Playwright.
       - name: JavaScript (node --check)

@@ -425,6 +425,19 @@ else:
     sys.exit(1)
 
 
+# The active dual-stack cluster uses a different suffix for the same hosts.
+# Resolve the tree parent only; IDs and API routing retain their own names.
+patch(
+    CLUSTER,
+    "                        my $group = $pve_nodes{$pn} ? $pn : 'Kubernetes';\n",
+    "                        my $pve_host = $pn =~ s/-dualstack\\z/-cloud/r;\n"
+    "                        my $group = $pve_nodes{$pn} ? $pn\n"
+    "                            : $pve_nodes{$pve_host} ? $pve_host : 'Kubernetes';\n",
+    "Cluster.pm: resolve aliases dos hosts de pods",
+    marker="my $pve_host = $pn =~ s/-dualstack",
+)
+
+
 # POC k8s (k8s-poc): rede do Kubernetes no Datacenter (/cluster/k8snet/network)
 # Ancora: ReplicationConfig existe em 9.1.x e 9.2.x (Cluster::Qemu so a partir
 # da 9.2) — mantem o patcher compativel com ambas as versoes.
