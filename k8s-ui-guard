@@ -82,7 +82,8 @@ K8SAPP_PM=/usr/share/perl5/PVE/API2/K8sApp.pm
 
 # integridade pelos markers dos patches (mesmos do manage.sh verify)
 intact() {
-  grep -q "^    'k3s',$" "$SERVICES_PM" 2>/dev/null || return 1
+  grep -Fq "? 'sufficit-k3s-dualstack' : 'k3s'" "$SERVICES_PM" 2>/dev/null || return 1
+  grep -Fq "'sufficit-k3s-dualstack': true," "$JS" 2>/dev/null || return 1
   grep -q 'POC k8s (k8s-poc)' "$CLUSTER_PM" 2>/dev/null || return 1
   grep -q 'PVE::API2::NodeK8sNet' "$NODES_PM" 2>/dev/null || return 1
   grep -q "itemId: 'kubernetes'," "$JS" 2>/dev/null || return 1

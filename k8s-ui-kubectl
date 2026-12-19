@@ -4,10 +4,21 @@ set -eu
 # Apoint writes an explicit kubeconfig. Eveo and Castrum use the path
 # mounted at /etc/rancher/k3s by the dual-stack systemd service.
 cluster=/var/lib/sufficit-k3s-dualstack
+inventory=/etc/sufficit/k8s-ui/inventory.yaml
+if [ "${1:-}" = --pve-inventory ]; then
+    shift
+    # Never fall back to the controller credentials for a restricted snapshot.
+    test -s "$inventory" && test -e /run/netns/sufficit-k3s-dualstack || exit 1
+    exec /usr/sbin/ip netns exec sufficit-k3s-dualstack /usr/local/bin/k3s kubectl --kubeconfig "$inventory" "$@"
+fi
 if [ -e /run/netns/sufficit-k3s-dualstack ]; then
     config=$cluster/rancher/k3s/k3s.yaml
     if [ -s "$cluster/kubeconfig" ]; then
         config=$cluster/kubeconfig
+    fi
+    # Keep existing operator actions on controllers. Workers only have inventory.
+    if [ ! -s "$config" ] && [ -s "$inventory" ]; then
+        config=$inventory
     fi
     exec /usr/sbin/ip netns exec sufficit-k3s-dualstack /usr/local/bin/k3s kubectl --kubeconfig "$config" "$@"
 fi

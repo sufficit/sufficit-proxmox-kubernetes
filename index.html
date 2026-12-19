@@ -135,10 +135,13 @@ const badge = (txt, cls) => `<span class="badge ${cls}">${txt}</span>`;
 
 async function loadPve() {
   const nodes = (await api('/api2/json/nodes')).data;
-  const node = nodes[0].node;
+  const st = (await api('/api2/json/cluster/k8snet/inventory?kind=status')).data;
+  const host = (st.node?.name || '').replace(/-dualstack$/, '-cloud');
+  const node = nodes.find(n => n.node === host)?.node;
+  if (!node) return;
   document.getElementById('pvenode').textContent = node;
   const svcs = (await api(`/api2/json/nodes/${node}/services`)).data;
-  const k3s = svcs.find(s => s.service === 'k3s');
+  const k3s = svcs.find(s => s.service === 'sufficit-k3s-dualstack') || svcs.find(s => s.service === 'k3s');
   const el = document.getElementById('svc');
   if (!k3s) { el.innerHTML = '<span class="err">serviço k3s não listado pela API</span>'; return; }
   const active = k3s['active-state'], unit = k3s['unit-state'];
@@ -177,7 +180,7 @@ async function loadNetwork() {
 }
 
 async function loadStatus() {
-  const st = await api('/pve2/js/k8s/status.json?_=' + Date.now());
+  const st = (await api('/api2/json/cluster/k8snet/inventory?kind=status')).data;
   document.getElementById('gen').textContent = st.generated || '—';
   document.getElementById('ver').textContent = st.version ? '· ' + st.version : '';
 

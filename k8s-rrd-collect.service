@@ -2,6 +2,7 @@
 Description=Node-local Kubernetes history for the Proxmox UI (RRD)
 After=rrdcached.service k3s.service
 Wants=rrdcached.service
+ConditionFileIsExecutable=/usr/local/bin/k3s
 
 [Service]
 Type=oneshot

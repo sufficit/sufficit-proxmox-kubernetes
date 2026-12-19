@@ -29,6 +29,7 @@ never produces a negative step or a spike in the node/app series.
 Last modified: 2026-11-13 (multi-node, .since marker)
 """
 import fcntl
+import ipaddress
 import json
 import os
 import socket
@@ -52,6 +53,10 @@ API_CERT = (os.path.join(TLS_DIR, "client-admin.crt"),
             os.path.join(TLS_DIR, "client-admin.key"))
 LOCK = "/run/k8s-rrd-collect.lock"
 STATE = "/run/k8s-rrd-collect.state.json"
+INVENTORY_DIR = "/etc/sufficit/k8s-ui"
+INVENTORY_ONLY = os.path.isfile(os.path.join(INVENTORY_DIR, "inventory.yaml"))
+AGENT_CA = "/var/lib/sufficit-k3s-dualstack/data/agent/server-ca.crt"
+WORKER_API = "https://127.0.0.1:16443"
 STEP = 60
 HEARTBEAT = 120
 
@@ -285,7 +290,77 @@ def fetch_node(name, local):
             https_json(APISERVER, base + "/pods", API_CERT))
 
 
+def ready_addresses(nodes):
+    # Only the internal mesh is used for kubelet stats. Never follow an
+    # arbitrary ExternalIP or send the client certificate to an untrusted host.
+    addresses = {}
+    mesh = ipaddress.ip_network("198.18.0.0/15")
+    for node in nodes:
+        status = node["status"]
+        if not any(c["type"] == "Ready" and c["status"] == "True"
+                   for c in status.get("conditions", [])):
+            continue
+        for entry in status.get("addresses", []):
+            if entry["type"] != "InternalIP":
+                continue
+            ip = ipaddress.ip_address(entry["address"])
+            if ip in mesh:
+                addresses[node["metadata"]["name"]] = str(ip)
+                break
+    return addresses
+
+
+def collect_worker(now, prev, state, errors):
+    # The worker identity can list Pods and Nodes and get nodes/stats.
+    # Use the API for placement, then read each kubelet directly over TLS.
+    ctx = ssl.create_default_context(cafile=AGENT_CA)
+    ctx.load_cert_chain(os.path.join(INVENTORY_DIR, "client.crt"),
+                        os.path.join(INVENTORY_DIR, "client.key"))
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args):
+            return None
+
+    def get(url):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                             urllib.request.HTTPSHandler(context=ctx),
+                                             NoRedirect())
+        with opener.open(url, timeout=8) as response:
+            return json.load(response)
+
+    nodes = get(WORKER_API + "/api/v1/nodes")["items"]
+    addresses = ready_addresses(nodes)
+    if not addresses:
+        raise RuntimeError("no ready K3s nodes in the dual-stack mesh")
+    pods = get(WORKER_API + "/api/v1/pods")
+    capacity = {n["metadata"]["name"]: n["status"]["capacity"] for n in nodes}
+    storage = [now, {}, []]
+    out = []
+    with ThreadPoolExecutor(max_workers=min(8, len(addresses))) as pool:
+        queries = {name: pool.submit(get, f"https://{ip}:10250/stats/summary")
+                   for name, ip in addresses.items()}
+        for name, query in queries.items():
+            try:
+                summary = query.result()
+                if summary["node"]["nodeName"] != name:
+                    raise ValueError("kubelet node mismatch")
+                cap = {"cpus": cpu_cores(capacity[name]["cpu"]),
+                       "mem": quantity_bytes(capacity[name]["memory"])}
+                values = node_sample(name, summary, pods, cap, now, prev, state)
+                out.append((name, *values))
+                storage[1][name] = values[0]["maxdisk"]
+                storage[2].extend([ns, pod, v["disk"]] for (ns, pod), v in values[2].items()
+                                  if v["disk"] is not None)
+            except Exception as exc:
+                errors.append(f"{name}: {exc}")
+    if out:
+        state["@storage"] = storage
+    return out
+
+
 def collect(now, prev, state, errors):
+    if INVENTORY_ONLY:
+        return collect_worker(now, prev, state, errors)
     local = socket.gethostname()
     caps = {}
     try:
@@ -341,6 +416,9 @@ def save_state(state):
 
 def main():
     dry = "--dry-run" in sys.argv
+    if INVENTORY_ONLY:
+        with open("/run/netns/sufficit-k3s-dualstack", "rb") as netns:
+            os.setns(netns.fileno(), os.CLONE_NEWNET)
     lockf = open(LOCK, "w")
     try:
         fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -355,6 +433,9 @@ def main():
         prev = {}
     state, errors = {}, []
     nodes = collect(now, prev, state, errors)
+    if INVENTORY_ONLY and not nodes:
+        print("No worker samples:", *errors, file=sys.stderr)
+        return 1
 
     targets = []
     for node, nodev, apps, pods in nodes:

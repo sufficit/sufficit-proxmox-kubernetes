@@ -18,10 +18,14 @@ JS=/usr/share/pve-manager/js/pvemanagerlib.js
 TPL=/usr/share/pve-manager/index.html.tpl
 K8S_DIR=/usr/share/pve-manager/js/k8s
 K8S_STATE_DIR=/var/lib/pve-manager/k8s
+SNAP_DIR=$K8S_DIR
+if [ -s /etc/sufficit/k8s-ui/inventory.yaml ]; then SNAP_DIR=$K8S_STATE_DIR; fi
 GEN=/usr/local/sbin/gen-k8s-status.py
 KUBECTL=/usr/local/sbin/k8s-ui-kubectl
 FQDN=$(hostname -f)
-SHORT=$(hostname)
+SHORT=$(hostname -s)
+k3s_unit=k3s
+[ ! -f /etc/systemd/system/sufficit-k3s-dualstack.service ] || k3s_unit=sufficit-k3s-dualstack
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 
 ok()   { printf "  [OK]   %s\n" "$1"; }
@@ -42,7 +46,7 @@ verify() {
   fi
 
   echo "== Patches =="
-  grep -q "^    'k3s',$" "$SERVICES_PM" && ok "k3s listado em Services.pm" || fail "k3s ausente em Services.pm"
+  grep -Fq "? 'sufficit-k3s-dualstack' : 'k3s'" "$SERVICES_PM" && ok "unidade K3s em Services.pm" || fail "Services.pm sem unidade K3s"
   grep -q "POC k8s (k8s-poc)" "$CLUSTER_PM" && ok "Cluster.pm injeta k8sapp em /cluster/resources" || fail "Cluster.pm sem patch k8sapp"
   grep -q "POC k8s (k8s-poc)" "$NODES_PM" && ok "Nodeinfo.pm registra /nodes/{node}/k8sapp" || fail "Nodeinfo.pm sem endpoint k8sapp"
   [ -f "$K8SAPP_PM" ] && ok "K8sApp.pm instalado" || fail "K8sApp.pm ausente"
@@ -86,13 +90,17 @@ verify() {
   [ -s "$K8S_DIR/app-browser.js" ] && ok "app-browser.js presente" || fail "app-browser.js ausente"
   # The snapshot is regenerated only while the UI is in use (cron --if-demand):
   # verify regenerates it once when older than 2 min instead of reporting stale.
-  if [ -x "$GEN" ] && { [ ! -s "$K8S_DIR/apps.json" ] || [ -n "$(find "$K8S_DIR/apps.json" -mmin +2 2>/dev/null)" ]; }; then
+  if [ -x "$GEN" ] && { [ ! -s "$SNAP_DIR/apps.json" ] || [ -n "$(find "$SNAP_DIR/apps.json" -mmin +2 2>/dev/null)" ]; }; then
     "$GEN" >/dev/null 2>&1 || true
   fi
-  [ -s "$K8S_DIR/apps.json" ] && ok "apps.json presente" || fail "apps.json ausente"
-  [ -s "$K8S_DIR/status.json" ] && ok "status.json presente" || fail "status.json ausente"
+  [ -s "$SNAP_DIR/apps.json" ] && ok "apps.json presente" || fail "apps.json ausente"
+  [ -s "$SNAP_DIR/status.json" ] && ok "status.json presente" || fail "status.json ausente"
   # History lives in RRD (k8s-rrd-collect); the JSON history files are gone.
-  [ -s "/var/lib/rrdcached/db/pve-k8s-1.0/$SHORT/node" ] && ok "historico RRD do no presente" || fail "historico RRD do no ausente (k8s-rrd-collect)"
+  rrd_node=$SHORT
+  if [ "$k3s_unit" = sufficit-k3s-dualstack ]; then
+    rrd_node=${SHORT%-cloud}-dualstack
+  fi
+  [ -s "/var/lib/rrdcached/db/pve-k8s-1.0/$rrd_node/node" ] && ok "historico RRD do no presente" || fail "historico RRD do no ausente (k8s-rrd-collect)"
   [ -f "$K8S_STATE_DIR/desired.json" ] && ok "desired.json persistente presente" || ok "desired.json ainda vazio (criado ao primeiro Stop/Scale)"
   [ -f "$K8S_STATE_DIR/notes.json" ] && ok "notes.json persistente presente" || ok "notes.json ainda vazio (criado no primeiro Notes save)"
   [ ! -e "$K8S_DIR/notes.json" ] && ok "diretorio estatico sem notes.json" || fail "notes.json no diretorio estatico (mover para $K8S_STATE_DIR)"
@@ -105,8 +113,6 @@ verify() {
   systemctl is-active --quiet k8s-rrd-collect.timer && ok "k8s-rrd-collect.timer ativo (historico RRD)" || fail "k8s-rrd-collect.timer inativo"
 
   echo "== Serviços =="
-  k3s_unit=k3s
-  [ ! -e /run/netns/sufficit-k3s-dualstack ] || k3s_unit=sufficit-k3s-dualstack
   for s in "$k3s_unit" pveproxy pvedaemon pvestatd; do
     st=$(systemctl is-active "$s" 2>/dev/null)
     [ "$st" = active ] && ok "$s: active" || fail "$s: $st"
@@ -131,11 +137,15 @@ verify() {
   done
 
   echo "== HTTP via pveproxy =="
-  for p in /pve2/js/k8s/index.html /pve2/js/k8s/app-browser.js /pve2/js/k8s/status.json /pve2/js/k8s/apps.json; do
+  for p in /pve2/js/k8s/index.html /pve2/js/k8s/app-browser.js; do
     code=$(curl -sk --resolve "$FQDN:8006:127.0.0.1" -o /dev/null -w "%{http_code}" "https://$FQDN:8006$p")
     [ "$code" = 200 ] && ok "$p -> 200" || fail "$p -> $code (novo dir criado? systemctl restart pveproxy)"
   done
 
+  export SNAP_DIR
+  for kind in apps status; do
+    pvesh get /cluster/k8snet/inventory --kind "$kind" --output-format json >/dev/null && ok "inventory $kind" || fail "inventory $kind"
+  done
   echo "== API k8sapp =="
   TOK=""; AUTH=""
   # Token efemero com nome UNICO por execucao (o user.cfg e compartilhado no
@@ -172,13 +182,13 @@ except Exception:
   TOK=$(timeout 30 pveum user token add root@pam "$TOKNAME" --privsep 0 --output-format json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])' 2>/dev/null || true)
   if [ -n "$TOK" ]; then
     AUTH="PVEAPIToken=root@pam!$TOKNAME=$TOK"
-    appid=$(python3 -c 'import json; d=json.load(open("/usr/share/pve-manager/js/k8s/apps.json")); a=(d.get("apps") or [{}])[0]; print(a.get("appid") or ((a.get("namespace","")+":"+a.get("name","")) if a else ""))' 2>/dev/null)
+    appid=$(python3 -c 'import json; d=json.load(open(__import__("os").environ["SNAP_DIR"]+"/apps.json")); a=(d.get("apps") or [{}])[0]; print(a.get("appid") or ((a.get("namespace","")+":"+a.get("name","")) if a else ""))' 2>/dev/null)
     code=$(curl -sk --resolve "$FQDN:8006:127.0.0.1" -H "Authorization: $AUTH" -o /dev/null -w "%{http_code}" "https://$FQDN:8006/api2/json/nodes/$SHORT/k8sapp/$appid/rrddata?timeframe=hour")
     [ "$code" = 200 ] && ok "/k8sapp/{appid}/rrddata -> 200" || fail "/k8sapp/{appid}/rrddata -> $code"
     # v1.0.11: serie agregada do no (graficos nativos da aba Kubernetes).
     code=$(curl -sk --resolve "$FQDN:8006:127.0.0.1" -H "Authorization: $AUTH" -o /dev/null -w "%{http_code}" "https://$FQDN:8006/api2/json/nodes/$SHORT/k8sapp/node/rrddata?timeframe=hour")
     [ "$code" = 200 ] && ok "/k8sapp/node/rrddata -> 200 (serie agregada do no)" || fail "/k8sapp/node/rrddata -> $code"
-    podname=$(python3 -c 'import json; d=json.load(open("/usr/share/pve-manager/js/k8s/apps.json")); a=(d.get("apps") or [{}])[0]; print(((a.get("pods") or [{}])[0]).get("name",""))' 2>/dev/null)
+    podname=$(python3 -c 'import json; d=json.load(open(__import__("os").environ["SNAP_DIR"]+"/apps.json")); a=(d.get("apps") or [{}])[0]; print(((a.get("pods") or [{}])[0]).get("name",""))' 2>/dev/null)
     if [ -n "$podname" ]; then
       code=$(curl -sk --resolve "$FQDN:8006:127.0.0.1" -H "Authorization: $AUTH" -o /dev/null -w "%{http_code}" "https://$FQDN:8006/api2/json/nodes/$SHORT/k8sapp/$appid/pods/$podname/rrddata?timeframe=hour")
       [ "$code" = 200 ] && ok "/k8sapp/{appid}/pods/{pod}/rrddata -> 200" || fail "/k8sapp/{appid}/pods/{pod}/rrddata -> $code"
@@ -218,11 +228,9 @@ except Exception:
   out=$(pvesh get "/nodes/$SHORT/services" --output-format json 2>/dev/null | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
-m=[s for s in d if s['service']=='k3s']
+m=[s for s in d if s['service']=='$k3s_unit']
 print(m[0]['state'] if m else 'AUSENTE')" 2>/dev/null)
-  if [ "$k3s_unit" = k3s ]; then
-    [ "$out" = running ] && ok "/services lista k3s=running" || fail "/services: $out"
-  fi
+  [ "$out" = running ] && ok "/services lista $k3s_unit=running" || fail "/services $k3s_unit $out"
 
   napps=$(pvesh get /cluster/resources --output-format json 2>/dev/null | python3 -c "
 import json,sys
