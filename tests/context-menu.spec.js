@@ -121,10 +121,10 @@ test.describe('Kubernetes application context menu', () => {
     // DaemonSets cannot be scaled and the menu (correctly) disables Scale.
     const target = await page.evaluate(() => new Promise((resolve) => {
       Ext.Ajax.request({
-        url: '/pve2/js/k8s/apps.json',
+        url: '/api2/json/cluster/k8snet/inventory?kind=apps', disableCaching: false,
         success: (r) => {
           let apps = [];
-          try { apps = JSON.parse(r.responseText).apps || []; } catch (e) { /* keep [] */ }
+          try { apps = JSON.parse(r.responseText).data.apps || []; } catch (e) { /* keep [] */ }
           const dep = apps.find((x) => x.kind === 'Deployment');
           const any = dep || apps[0] || null;
           resolve(any ? { k8sapp: `${any.namespace}/${any.name}`, kind: any.kind } : null);

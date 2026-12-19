@@ -8,6 +8,30 @@ SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "patch_ui.py"
 
 
 class PodPlacementTests(unittest.TestCase):
+    def test_service_patch_handles_legacy_and_clean_installations(self):
+        tree = ast.parse(SCRIPT.read_text())
+        tags = {"Services.pm: lista de servicos", "pvemanagerlib.js: startOnlyServices",
+                "pvemanagerlib.js: startOnlyServices dual-stack"}
+        body = [s for s in tree.body if
+                (isinstance(s, ast.FunctionDef) and s.name == "patch") or
+                (isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
+                 and any(isinstance(a, ast.Constant) and a.value in tags for a in s.value.args))]
+        script = compile(ast.Module(body=body, type_ignores=[]), str(SCRIPT), "exec")
+        with tempfile.TemporaryDirectory() as directory:
+            service = pathlib.Path(directory) / "Services.pm"
+            js = pathlib.Path(directory) / "pvemanagerlib.js"
+            for old in (True, False):
+                service.write_text("    'cron',\n" + ("    'k3s',\n" if old else "") + "    'ksmtuned',")
+                js.write_text("                    startOnlyServices: {\n"
+                              "                        pveproxy: true,\n"
+                              "                        pvedaemon: true,\n"
+                              "                        'pve-cluster': true,\n"
+                              + ("                        k3s: true,\n" if old else "") + "                    },")
+                for _ in range(2):
+                    exec(script, {"SERVICES": service, "JS": js})
+                self.assertEqual(service.read_text().count("? 'sufficit-k3s-dualstack' : 'k3s'"), 1)
+                self.assertEqual(js.read_text().count("'sufficit-k3s-dualstack': true,"), 1)
+
     def test_cluster_patch_routes_pods_to_registered_hosts(self):
         source = ast.parse(SCRIPT.read_text())
         block = next(

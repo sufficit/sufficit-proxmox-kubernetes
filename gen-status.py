@@ -19,6 +19,8 @@ Read-only, local data; exposes no secrets.
 Last modified: 2026-11-14
 """
 import datetime
+import grp
+import ipaddress
 import json
 import os
 import re
@@ -27,8 +29,12 @@ import subprocess
 import sys
 import syslog
 import tempfile
+import time
 
-OUT_DIR = "/usr/share/pve-manager/js/k8s"
+INVENTORY_ONLY = os.path.isfile("/etc/sufficit/k8s-ui/inventory.yaml") or os.path.isfile(
+    "/var/lib/pve-manager/k8s/apps.json"
+)
+OUT_DIR = "/var/lib/pve-manager/k8s" if INVENTORY_ONLY else "/usr/share/pve-manager/js/k8s"
 OUT_STATUS = os.path.join(OUT_DIR, "status.json")
 OUT_APPS = os.path.join(OUT_DIR, "apps.json")
 OUT_HISTORY = os.path.join(OUT_DIR, "history.json")
@@ -37,6 +43,7 @@ OUT_NODE_HISTORY = os.path.join(OUT_DIR, "node-history.json")
 K3S = "/usr/local/bin/k3s"
 KUBECTL = "/usr/local/sbin/k8s-ui-kubectl"
 NODENAME = socket.gethostname().split(".")[0]
+RRD_STATE = "/run/k8s-rrd-collect.state.json"
 
 # History (graphs) moved to k8s-rrd-collect (RRD, every PVE node); these JSON
 # files are no longer produced and are removed on the next run.
@@ -60,10 +67,14 @@ USER_RE = re.compile(r"^\S+ \S+ (\S+) \[")
 TS_RE = re.compile(r"\[(\d{2})/(\d{2})/(\d{4}):(\d{2}):(\d{2}):(\d{2}) ([+-]\d{4})\]")
 
 
+def kubectl_command(*args):
+    return [KUBECTL, "--pve-inventory", *args] if INVENTORY_ONLY else [KUBECTL, *args]
+
+
 def kc_json(*args, timeout=20):
     try:
         r = subprocess.run(
-            [KUBECTL, *args], capture_output=True, text=True, timeout=timeout
+            kubectl_command(*args), capture_output=True, text=True, timeout=timeout
         )
         return json.loads(r.stdout) if r.returncode == 0 else None
     except Exception:
@@ -73,7 +84,7 @@ def kc_json(*args, timeout=20):
 def kc_text(*args, timeout=20):
     try:
         r = subprocess.run(
-            [KUBECTL, *args], capture_output=True, text=True, timeout=timeout
+            kubectl_command(*args), capture_output=True, text=True, timeout=timeout
         )
         return r.stdout if r.returncode == 0 else ""
     except Exception:
@@ -166,7 +177,11 @@ def write_json(path, obj, compact=False):
         # indent=1 fell back to the pure-Python encoder and cost ~20 s per run
         # on a 22 MB history.json (2026-11-13). `compact` kept for callers.
         f.write(json.dumps(obj, separators=(",", ":")))
-    os.chmod(tmp, 0o644)
+    if INVENTORY_ONLY:
+        os.chown(tmp, -1, grp.getgrnam("www-data").gr_gid)
+        os.chmod(tmp, 0o640)
+    else:
+        os.chmod(tmp, 0o644)
     os.replace(tmp, path)
 
 
@@ -179,6 +194,53 @@ def read_json(path, default):
 
 
 # ---------------------------------------------------------------- status.json
+def local_node(items):
+    by_name = {item["metadata"]["name"]: item for item in items}
+    for name in (NODENAME, re.sub(r"-cloud$", "-dualstack", NODENAME)):
+        if name in by_name:
+            return by_name[name]
+    if len(items) == 1 and not INVENTORY_ONLY:
+        return items[0]
+    raise ValueError(f"no Kubernetes node mapped to {NODENAME}")
+
+
+def mesh_network(nodes):
+    root = "/var/lib/sufficit-k3s-dualstack"
+    flannel = read_json(root + "/data/agent/etc/flannel/net-conf.json", {})
+    service = kc_json("get", "servicecidrs.networking.k8s.io", "kubernetes", "-o", "json")
+    cidrs = (service or {}).get("spec", {}).get("cidrs", [])
+    if not flannel.get("Network") or not cidrs:
+        return {}
+    network = ipaddress.ip_network(flannel["Network"])
+    iface = ""
+    with open(root + "/rancher/k3s/config.yaml", encoding="utf-8") as config:
+        for line in config:
+            match = re.fullmatch(r'flannel-iface:\s*([\w.-]+)', line.strip())
+            if match:
+                iface = match[1]
+    result = {}
+    for nd in nodes:
+        name = nd["metadata"]["name"]
+        pod_cidrs = nd.get("spec", {}).get("podCIDRs", [])
+        if not name.endswith("-dualstack") or not any(
+            ipaddress.ip_network(c).subnet_of(network) for c in pod_cidrs if ":" not in c
+        ):
+            continue
+        host = name.removesuffix("-dualstack") + "-cloud"
+        ipv4 = next((a["address"] for a in nd["status"]["addresses"]
+                     if a["type"] == "InternalIP" and ":" not in a["address"]), None)
+        if not ipv4:
+            continue
+        result[host] = {
+            "node-ip": ipv4, "podcidr": str(network), "servicecidr": cidrs[0],
+            "backend": flannel.get("Backend", {}).get("Type", ""),
+            "podcidr6": flannel.get("IPv6Network"), "servicecidr6": next((s for s in cidrs if ":" in s), None),
+        }
+        if host == NODENAME:
+            result[host]["flannel-iface"] = iface
+    return result
+
+
 def build_status():
     st = {"generated": datetime.datetime.now().isoformat(timespec="seconds")}
 
@@ -191,7 +253,7 @@ def build_status():
     nodes_raw = kc_json("get", "nodes", "-o", "json")
     if nodes_raw:
         try:
-            nd = nodes_raw["items"][0]
+            nd = local_node(nodes_raw["items"])
             conds = {c["type"]: c["status"] for c in nd["status"]["conditions"]}
             addrs = {a["type"]: a["address"] for a in nd["status"]["addresses"]}
             ni = nd["status"]["nodeInfo"]
@@ -212,6 +274,8 @@ def build_status():
                 "cpu": nd["status"]["capacity"].get("cpu"),
                 "memoryGiB": memory_gib(nd["status"]["capacity"].get("memory")),
             }
+            if INVENTORY_ONLY:
+                st["network"] = mesh_network(nodes_raw["items"])
         except Exception as e:
             st["node_error"] = str(e)
 
@@ -272,8 +336,11 @@ def node_capacity(name=None):
     name = name or NODENAME
     items = k8s_nodes()
     pick = next((n for n in items if (n.get("metadata") or {}).get("name") == name), None)
-    if pick is None and len(items) == 1:
-        pick = items[0]
+    if pick is None and name == NODENAME:
+        try:
+            pick = local_node(items)
+        except ValueError:
+            pass
     try:
         cap = pick["status"]["capacity"]
         return float(cap.get("cpu") or 0) or 1.0, mem_bytes(cap.get("memory"))
@@ -336,6 +403,13 @@ def _read_node_summary(node):
 
 
 def _read_kubelet_disk():
+    if INVENTORY_ONLY:
+        # The RRD worker already fetched /stats/summary. No nodes/proxy access.
+        record = read_json(RRD_STATE, {}).get("@storage")
+        if not record or time.time() - record[0] > 180:
+            return {}, {}
+        return {(ns, pod): used for ns, pod, used in record[2]}, record[1]
+
     from concurrent.futures import ThreadPoolExecutor
 
     names = [
@@ -432,9 +506,10 @@ def build_apps():
     node_cpus, node_mem = node_capacity()
     metrics = pod_metrics()
     pod_disk, disk_caps = kubelet_disk()
-    host_cap = disk_caps.get(NODENAME) or host_disk()[1]
+    local = local_node(k8s_nodes())["metadata"]["name"] if INVENTORY_ONLY else NODENAME
+    host_cap = disk_caps.get(local) or host_disk()[1]
     dns_ip = cluster_dns()
-    events = collect_events()
+    events = {} if INVENTORY_ONLY else collect_events()
 
     # ReplicaSet -> Deployment controlador (pods apontam para o RS, não para o Deploy)
     rs_owner = {}
@@ -496,7 +571,7 @@ def build_apps():
         app["annotations"] = {
             k: v
             for k, v in (it["metadata"].get("annotations") or {}).items()
-            if k != "kubectl.kubernetes.io/last-applied-configuration"
+            if not INVENTORY_ONLY and k != "kubectl.kubernetes.io/last-applied-configuration"
         }
         pod_spec = ((spec.get("template") or {}).get("spec")) or {}
         strategy = spec.get("strategy") or spec.get("updateStrategy") or {}
@@ -609,7 +684,8 @@ def build_apps():
         app["_disk"] += disk_b
         # teto de disco do POD: limite ephemeral-storage declarado ou, sem
         # limite, a capacidade do sistema de arquivos do no onde ele roda.
-        pod_node = spec.get("nodeName") or NODENAME
+        # A Pending pod without a scheduler assignment belongs to no PVE host.
+        pod_node = spec.get("nodeName") or "unscheduled"
         pod_lim_disk = sum(
             mem_bytes(((c.get("resources") or {}).get("limits") or {}).get("ephemeral-storage"))
             for c in (spec.get("containers") or [])
@@ -639,7 +715,7 @@ def build_apps():
                 "status": phase,
                 "restarts": restarts,
                 "age": age(meta.get("creationTimestamp")),
-                "node": spec.get("nodeName") or NODENAME,
+                "node": pod_node,
                 "ip": status.get("podIP") or "—",
                 "hostip": status.get("hostIP") or "—",
                 "cpu": fmt_cpu(cpu_m),
@@ -802,8 +878,6 @@ def cleanup_legacy_history():
 
 
 if __name__ == "__main__":
-    import time
-
     if "--if-demand" in sys.argv:
         now = time.time()
         last = ui_demand(now)

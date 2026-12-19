@@ -153,14 +153,17 @@ sub read_unit_net_args {
     return \%args;
 }
 
-# Config.yaml legado (somente as chaves planas que a POC conhece).
+# O K3s isolado monta seu próprio config.yaml no namespace do serviço.
 sub read_config_yaml_args {
+    my ($path) = @_;
     my %args;
-    return \%args if !-f '/etc/rancher/k3s/config.yaml';
-    my $raw = eval { file_get_contents('/etc/rancher/k3s/config.yaml') };
+    return \%args if !-f $path;
+    my $raw = eval { file_get_contents($path) };
     return \%args if !$raw;
     while ($raw =~ m/^\s*(cluster-cidr|service-cidr|flannel-iface|node-ip):\s*(\S+)\s*$/mg) {
-        $args{$1} = $2;
+        my ($key, $value) = ($1, $2);
+        $value =~ s/^(['"])(.*)\1$/$2/;
+        $args{$key} = $value;
     }
     return \%args;
 }
@@ -330,9 +333,27 @@ sub compute_conflicts {
 # A leitura é compartilhada com o endpoint per-node. Manter esta função sem
 # parâmetros é importante: proxyto=>node já seleciona o host remoto no
 # dispatcher, portanto tudo abaixo continua lendo a unit e o kernel LOCAIS.
+sub inventory_snapshot {
+    my ($kind) = @_;
+    my $file = $kind eq 'apps' ? 'apps.json' : 'status.json';
+    my $path = "/var/lib/pve-manager/k8s/$file";
+    $path = "/usr/share/pve-manager/js/k8s/$file" unless -f $path;
+    return decode_json(file_get_contents($path, 32 * 1024 * 1024));
+}
+
+sub mesh_network {
+    my $path = '/var/lib/pve-manager/k8s/status.json';
+    return {} unless -f $path;
+    my $data = eval { inventory_snapshot('status') };
+    return $data && ref($data->{network}) eq 'HASH' ? $data->{network} : {};
+}
+
 sub node_snapshot {
-    my $unit_args = read_unit_net_args();
-    my $yaml_args = read_config_yaml_args();
+    my $mesh = mesh_network()->{PVE::INotify::nodename()} // {};
+    my $unit_args = $mesh->{podcidr} ? {} : read_unit_net_args();
+    my $yaml_args = read_config_yaml_args($mesh->{podcidr}
+        ? '/var/lib/sufficit-k3s-dualstack/rancher/k3s/config.yaml'
+        : '/etc/rancher/k3s/config.yaml');
     my $flannel = read_flannel_conf();
     my $interfaces = live_interfaces();
 
@@ -341,10 +362,10 @@ sub node_snapshot {
         $declared->{$flag} = $unit_args->{$flag} // $yaml_args->{$flag};
     }
 
-    my $effective_podcidr = $flannel->{Network}
+    my $effective_podcidr = $mesh->{podcidr} || $flannel->{Network}
         || $declared->{'cluster-cidr'}
         || $DEFAULT_CLUSTERCIDR;
-    my $servicecidr = $declared->{'service-cidr'} || $DEFAULT_SERVICECIDR;
+    my $servicecidr = $mesh->{servicecidr} || $declared->{'service-cidr'} || $DEFAULT_SERVICECIDR;
     my $sdn_vnets = [ sdn_vnets_flat($interfaces) ];
     my $conflicts = compute_conflicts(
         [
@@ -367,8 +388,9 @@ sub node_snapshot {
             backend => $flannel->{Backend}->{Type} // 'vxlan',
             'flannel-iface' => $declared->{'flannel-iface'} // '(auto)',
             'node-ip' => $declared->{'node-ip'} // '',
+            %$mesh,
         },
-        unit => $K3S_UNIT,
+        unit => $mesh->{podcidr} ? '/etc/systemd/system/sufficit-k3s-dualstack.service' : $K3S_UNIT,
         interfaces => $interfaces,
         sdn => {
             applied => (-f $SDN_RUNNING) ? 1 : 0,
@@ -417,18 +439,40 @@ sub cluster_aggregate {
     }
     # o snapshot AO VIVO do no local tem sempre precedencia (e cobre o
     # intervalo entre o boot e a primeira passada do publicador)
-    $snaps{$nodename} = {
-        version => 1,
-        node => $nodename,
-        timestamp => $now,
-        snapshot => $local_snap,
-        live => 1,
-    };
+    my $local_conflicts = [];
+    if (-x $K3S_BIN) {
+        $snaps{$nodename} = {
+            version => 1,
+            node => $nodename,
+            timestamp => $now,
+            snapshot => $local_snap,
+            live => 1,
+        };
+        $local_conflicts = $local_snap->{conflicts} // [];
+    }
 
     my @nodes;
+    my $mesh = mesh_network();
+    my $pve_nodelist = eval { PVE::Cluster::get_nodelist() } || [];
+    # Um host novo pode nunca ter recebido o KV de um par indisponível.
+    # Só representar membros comuns ao PVE e K3s, sem inventar telemetria.
+    for my $node (@$pve_nodelist) {
+        next if $snaps{$node} || !$mesh->{$node};
+        $snaps{$node} = { snapshot => { effective => $mesh->{$node} } };
+    }
     for my $node (sort keys %snaps) {
         my $doc = $snaps{$node};
         my $snap = $doc->{snapshot};
+        # Older peers still publish k3s.service. Only associate a peer with
+        # the observed cluster when its Kubernetes PodCIDR belongs to it.
+        if ($mesh->{$node} && ($snap->{unit} // '') =~ m!/k3s\.service$!) {
+            $snap->{effective} = { 'flannel-iface' => '(auto)', %{ $mesh->{$node} } };
+            $snap->{conflicts} = compute_conflicts(
+                [{ cidr => $mesh->{$node}->{podcidr}, kind => 'pod' },
+                 { cidr => $mesh->{$node}->{servicecidr}, kind => 'service' }],
+                $snap->{interfaces} // [], $snap->{sdn}->{vnets} // [],
+            );
+        }
         my $age = defined($doc->{timestamp}) ? $now - $doc->{timestamp} : undef;
         push @nodes, {
             node => $node,
@@ -442,7 +486,7 @@ sub cluster_aggregate {
             # publicador roda a cada minuto; acima de 10 min considera-se
             # esquecido (no reinstalado sem k3s, cron parado...) e sai do
             # calculo de consistencia
-            stale => (defined($age) && $age > 600) ? 1 : 0,
+            stale => (!defined($age) || $age > 600) ? 1 : 0,
             live => $doc->{live} ? 1 : 0,
             snapshot => $snap,
         };
@@ -468,21 +512,19 @@ sub cluster_aggregate {
         }
     }
 
-    my $pve_nodelist = eval { PVE::Cluster::get_nodelist() } || [];
     my $k8s_total = scalar(@nodes);
 
     return {
         %$local_snap,    # compat: campos do no local (declared/effective/unit/...)
         cluster => {
-            # nodes_total/reporting sao nos que publicaram k8snet; o total PVE
-            # fica separado para nao sugerir que todo host PVE roda k3s.
+            # Separar membros conhecidos de publicadores com dados recentes.
             nodes_total => $k8s_total,
             nodes_reporting => scalar(grep { !$_->{stale} } @nodes),
             pve_nodes_total => scalar(@$pve_nodelist),
             consistent => (@divergence ? 0 : 1),
         },
         nodes => \@nodes,
-        conflicts => [ @{ $local_snap->{conflicts} // [] }, @divergence ],
+        conflicts => [ @$local_conflicts, @divergence ],
     };
 }
 
@@ -504,7 +546,24 @@ __PACKAGE__->register_method({
         links => [{ rel => 'child', href => '{name}' }],
     },
     code => sub {
-        return [{ name => 'network' }];
+        return [{ name => 'network' }, { name => 'inventory' }];
+    },
+});
+
+__PACKAGE__->register_method({
+    name => 'inventory',
+    path => 'inventory',
+    method => 'GET',
+    permissions => { check => ['perm', '/', ['Sys.Audit']] },
+    description => 'Read the local snapshot of the Kubernetes inventory.',
+    parameters => {
+        additionalProperties => 0,
+        properties => { kind => { type => 'string', enum => [qw(apps status)] } },
+    },
+    returns => { type => 'object' },
+    code => sub {
+        my ($param) = @_;
+        return inventory_snapshot($param->{kind});
     },
 });
 

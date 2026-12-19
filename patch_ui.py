@@ -2,7 +2,7 @@
 """
 POC: integra o K3s na UI do Proxmox VE (no host pve02).
 
-1. Services.pm: adiciona 'k3s' a lista de servicos da aba System.
+1. Services.pm: mostra a unidade K3s em uso na aba System.
 2. Cluster.pm: injeta aplicacoes Kubernetes (tipo 'k8sapp') em /cluster/resources,
    lendo /usr/share/pve-manager/js/k8s/apps.json (gerado por gen-k8s-status.py).
    Com isso as apps aparecem NA ARVORE DE RECURSOS junto de VMs e LXCs.
@@ -155,10 +155,11 @@ def patch(path, anchor, replacement, tag, marker=None):
 backup(SERVICES)
 patch(
     SERVICES,
-    "    'cron',\n    'ksmtuned',",
-    "    'cron',\n    'k3s',\n    'ksmtuned',",
+    ("    'cron',\n    'ksmtuned',", "    'cron',\n    'k3s',\n    'ksmtuned',"),
+    ("    'cron',\n    (-f '/etc/systemd/system/sufficit-k3s-dualstack.service' "
+     "? 'sufficit-k3s-dualstack' : 'k3s'),\n    'ksmtuned',",) * 2,
     "Services.pm: lista de servicos",
-    marker="    'k3s',",
+    marker="? 'sufficit-k3s-dualstack' : 'k3s'",
 )
 
 # ---------- 2) apps Kubernetes em /cluster/resources (Cluster.pm) ----------
@@ -438,6 +439,15 @@ patch(
 )
 
 
+patch(
+    CLUSTER,
+    "            my $appsfile = '/usr/share/pve-manager/js/k8s/apps.json';",
+    "            my $appsfile = -f '/var/lib/pve-manager/k8s/apps.json'\n"
+    "                ? '/var/lib/pve-manager/k8s/apps.json' : '/usr/share/pve-manager/js/k8s/apps.json';",
+    "Cluster.pm: inventário privado em workers",
+    marker="my $appsfile = -f '/var/lib/pve-manager/k8s/apps.json'",
+)
+
 # POC k8s (k8s-poc): rede do Kubernetes no Datacenter (/cluster/k8snet/network)
 # Ancora: ReplicationConfig existe em 9.1.x e 9.2.x (Cluster::Qemu so a partir
 # da 9.2) — mantem o patcher compativel com ambas as versoes.
@@ -578,7 +588,7 @@ else:
 # host e standalone, continua sendo apenas uma leitura local sem efeito extra.
 # Every 5 min: a snapshot is stale only after 600 s, and apply/rollback publish
 # immediately. Replaces the previous every-minute line (0.8 s CPU per run).
-PUBLISH_CRON = "*/5 * * * * /usr/local/sbin/k8snet-apply-node --publish >/dev/null 2>&1"
+PUBLISH_CRON = "*/5 * * * * test -x /usr/local/bin/k3s && /usr/local/sbin/k8snet-apply-node --publish >/dev/null 2>&1"
 _cron = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout
 _lines = [l for l in _cron.splitlines() if l.strip()]
 if PUBLISH_CRON not in _lines or any("k8snet-apply-node --publish" in l and l != PUBLISH_CRON for l in _lines):
@@ -596,7 +606,7 @@ else:
 # gen-k8s-status: snapshot apps.json/status.json for the UI, regenerated every
 # minute ONLY while the UI is in use (--if-demand; history lives in RRD).
 # Replaces any previous gen-k8s-status line (the old one ran unconditionally).
-GEN_CRON = "* * * * * /usr/local/sbin/gen-k8s-status.py --if-demand >/dev/null 2>&1"
+GEN_CRON = "* * * * * test -x /usr/local/bin/k3s && /usr/local/sbin/gen-k8s-status.py --if-demand >/dev/null 2>&1"
 _other = [l for l in _lines if "gen-k8s-status" not in l]
 if _other + [GEN_CRON] != _lines:
     _lines = _other + [GEN_CRON]
@@ -892,6 +902,13 @@ patch(
     "pvemanagerlib.js: startOnlyServices",
     marker="k3s: true,",
 )
+patch(
+    JS,
+    "                        k3s: true,",
+    "                        k3s: true,\n                        'sufficit-k3s-dualstack': true,",
+    "pvemanagerlib.js: startOnlyServices dual-stack",
+    marker="'sufficit-k3s-dualstack': true,",
+)
 
 # icone + rotulo da pasta "Kubernetes Applications" (Folder View)
 patch(
@@ -965,12 +982,18 @@ if _tpl_clean != _tpl_raw:
     with open(TPL, "w", encoding="utf-8") as f:
         f.write(_tpl_clean)
     print("[ok] index.html.tpl: token k8spoc anterior removido (idempotencia)")
+_manager_script = '    <script type="text/javascript" src="/pve2/js/pvemanagerlib.js?ver=[% version %]"></script>'
+_manager_scripts = (
+    _manager_script,
+    _manager_script.replace("[% version %]", "[% version %]-[% manager_mtime %]"),
+)
+_browser_script = '    <script type="text/javascript" src="/pve2/js/k8s/app-browser.js?ver=[% version %]"></script>'
 patch(
     TPL,
-    "    <script type=\"text/javascript\" src=\"/pve2/js/pvemanagerlib.js?ver=[% version %]\"></script>",
-    "    <script type=\"text/javascript\" src=\"/pve2/js/pvemanagerlib.js?ver=[% version %]\"></script>\n"
-    "    <script type=\"text/javascript\" src=\"/pve2/js/k8s/app-browser.js?ver=[% version %]\"></script>",
+    _manager_scripts,
+    tuple(f"{line}\n{_browser_script}" for line in _manager_scripts),
     "index.html.tpl: script app-browser.js",
+    marker=_browser_script.strip(),
 )
 
 # ---------- 5) registrar CmdMenu Kubernetes e roteamento do menu ----------
@@ -1200,7 +1223,8 @@ with open(TPL, encoding="utf-8") as f:
     _tpl = f.read()
 # "&amp;" e o correto dentro do atributo HTML; o navegador decodifica para "&".
 _new_tpl = re.sub(
-    r'(src="/pve2/js/(?:pvemanagerlib\.js|k8s/app-browser\.js)\?ver=\[% version %\])'
+    r'(src="/pve2/js/(?:pvemanagerlib\.js|k8s/app-browser\.js)\?ver=\[% version %\]'
+    r'(?:-\[% manager_mtime %\])?)'
     r'(?:&amp;k8spoc=[0-9a-f]+)?"',
     r"\1&amp;k8spoc=" + CACHE_TOKEN + '"',
     _tpl,

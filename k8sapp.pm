@@ -22,7 +22,8 @@ use File::ReadBackwards;
 
 use base qw(PVE::RESTHandler);
 
-my $apps_file = '/usr/share/pve-manager/js/k8s/apps.json';
+my $apps_file = -f '/var/lib/pve-manager/k8s/apps.json'
+    ? '/var/lib/pve-manager/k8s/apps.json' : '/usr/share/pve-manager/js/k8s/apps.json';
 my $history_file = '/usr/share/pve-manager/js/k8s/history.json';
 my $pod_history_file = '/usr/share/pve-manager/js/k8s/pod-history.json';
 my $node_history_file = '/usr/share/pve-manager/js/k8s/node-history.json';
@@ -1087,6 +1088,8 @@ sub rrd_wanted {
     my ($source) = @_;
     return 0 if ($source // 'auto') eq 'json';
     return 1 if ($source // 'auto') eq 'rrd';
+    # A new worker has no legacy history. Show samples as soon as collected.
+    return 1 if -f '/var/lib/pve-manager/k8s/apps.json';
     my $since = eval { file_get_contents("$rrd_root/.since") } // '';
     return $since =~ /^(\d+)/ && (time() - $1) >= 86400 ? 1 : 0;
 }
@@ -1144,6 +1147,9 @@ sub rrd_guest_row {
 sub node_rrddata {
     my ($param) = @_;
     my $node = $param->{node};
+    my $alias = $node =~ s/-cloud\z/-dualstack/r;
+    $node = $alias if $alias =~ $rrd_name_re && -f "$rrd_root/$alias/node"
+        && (!-f "$rrd_root/$node/node" || -f '/var/lib/pve-manager/k8s/apps.json');
     if (rrd_wanted($param->{source}) && $node =~ $rrd_name_re && -f "$rrd_root/$node/node") {
         return [ map {
             my $r = $_;

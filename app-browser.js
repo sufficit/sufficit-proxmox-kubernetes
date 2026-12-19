@@ -1014,12 +1014,12 @@ Proxmox.Utils.override_task_descriptions({
 // Fetch one application record from the UI snapshot (apps.json).
 PVE.k8s.getApp = function (appid, callback) {
     Ext.Ajax.request({
-        url: '/pve2/js/k8s/apps.json?_=' + Date.now(),
+        url: '/api2/json/cluster/k8snet/inventory?kind=apps', disableCaching: false,
         method: 'GET',
         failure: () => callback(null),
         success: response => {
             let data = {};
-            try { data = JSON.parse(response.responseText || '{}'); } catch (e) { /* keep {} */ }
+            try { data = JSON.parse(response.responseText || '{}').data || {}; } catch (e) { /* keep {} */ }
             let app = (data.apps || []).find(a => `${a.namespace}:${a.name}` === appid);
             callback(app || null);
         },
@@ -1716,21 +1716,21 @@ Ext.define('PVE.k8s.ClusterBrowser', {
                 }
             };
             Ext.Ajax.request({
-                url: '/pve2/js/k8s/apps.json?_=' + Date.now(),
+                url: '/api2/json/cluster/k8snet/inventory?kind=apps', disableCaching: false,
                 failure: () => Ext.Msg.alert(
                     gettext('Error'),
                     `${gettext('Failed to load')}: apps.json`,
                 ),
                 success: response => {
-                    try { done.apps = JSON.parse(response.responseText || '{}'); } catch (e) { done.apps = {}; }
+                    try { done.apps = JSON.parse(response.responseText || '{}').data || {}; } catch (e) { done.apps = {}; }
                     merge();
                 },
             });
             Ext.Ajax.request({
-                url: '/pve2/js/k8s/status.json?_=' + Date.now(),
+                url: '/api2/json/cluster/k8snet/inventory?kind=status', disableCaching: false,
                 failure: () => { done.status = {}; merge(); },
                 success: response => {
-                    try { done.status = JSON.parse(response.responseText || '{}'); } catch (e) { done.status = {}; }
+                    try { done.status = JSON.parse(response.responseText || '{}').data || {}; } catch (e) { done.status = {}; }
                     merge();
                 },
             });
@@ -1988,7 +1988,7 @@ Ext.define('PVE.k8s.AppBrowser', {
         let me = this;
         let info = me.pveSelNode.data;
         Ext.Ajax.request({
-            url: '/pve2/js/k8s/apps.json?_=' + Date.now(),
+            url: '/api2/json/cluster/k8snet/inventory?kind=apps', disableCaching: false,
             method: 'GET',
             failure: function (rsp) {
                 me.setError(`<span class="red">${gettext('Error')}: ` +
@@ -1998,7 +1998,7 @@ Ext.define('PVE.k8s.AppBrowser', {
             },
             success: function (rsp) {
                 let data;
-                try { data = Ext.decode(rsp.responseText); } catch (e) { data = null; }
+                try { data = Ext.decode(rsp.responseText).data; } catch (e) { data = null; }
                 let app = data && (data.apps || []).find(a => a.id === info.id);
                 if (!app) {
                     me.setError(`<span class="red">${gettext('Error')}: ` +
